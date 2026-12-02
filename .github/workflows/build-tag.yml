@@ -1,7 +1,7 @@
 name: build-tag
 
-# Build signed Windows packages from a tag chosen when the workflow is started. The title defaults
-# to the tag, and the release is stable unless "prerelease" is ticked.
+# Build unsigned Windows packages (for personal use) from a tag chosen when the workflow is
+# started. The title defaults to the tag, and the release is stable unless "prerelease" is ticked.
 #
 # Only Windows (x64 + arm64) is built here. The shared release feed (build/release) deliberately
 # requires every platform's files, so this workflow publishes the packages as release assets
@@ -103,12 +103,6 @@ jobs:
           cache: npm
       - run: npm ci
 
-      # The Windows signing tool, at a fixed version and its own lock file. Rust first: the Arm
-      # runner may have none.
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-      - name: Windows signing tool
-        run: cargo install trusted-signing-cli --version 0.11.0 --locked
-
       - name: NSIS
         # NSIS's strlen_8192 build, so the uninstaller can take <install>\bin off a PATH longer
         # than 1024 characters (project.nsi). It goes first on PATH on both runners, because
@@ -141,15 +135,10 @@ jobs:
         shell: bash
         run: build/build.sh --vet
 
-      - name: Package
+      - name: Package (unsigned, for personal use)
+        # No SIGN_COMMAND: build/package.sh signs only when one is set. No APP_RELEASE_CHECK:
+        # that flag requires a signed/notarized release. The result is an unsigned Windows build.
         shell: bash
-        env:
-          APP_RELEASE_CHECK: '1'
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-          SIGN_COMMAND: 'trusted-signing-cli -e https://eus.codesigning.azure.net -a sign-1 -c Sign1 -d Rclone %1'
-          APPIMAGE_EXTRACT_AND_RUN: 1
         run: build/package.sh
 
       - name: Portable zip answers
@@ -175,18 +164,6 @@ jobs:
           [ -f "$root/rclone.conf" ] || { echo "::error::the first run didn't create rclone.conf"; exit 1; }
           out=$("$root/rcui.exe" update --check)
           grep -q '^yours: .*(portable)$' <<<"$out" || { echo "::error::update --check doesn't say the copy is portable"; exit 1; }
-
-      - name: Authenticode signatures
-        shell: pwsh
-        run: |
-          $bin = "build/bin/$env:GOOS-$env:GOARCH"
-          $arch = if ($env:GOARCH -eq 'arm64') { 'arm64' } else { 'x64' }
-          $setup = (Get-ChildItem "build/dist/Rclone-UI-*-windows-$arch-setup.exe").FullName
-          foreach ($f in $setup, "$bin/rcui.exe", "$bin/bin/rclone.exe") {
-            $sig = Get-AuthenticodeSignature $f
-            if ($sig.Status -ne 'Valid') { throw "${f}: $($sig.Status): $($sig.StatusMessage)" }
-            "${f}: $($sig.SignerCertificate.Subject)"
-          }
 
       - uses: actions/upload-artifact@v4
         with:
