@@ -1,0 +1,170 @@
+name: build-tag
+
+# Build a signed release from a tag chosen when the workflow is started. The title defaults to
+# the tag, and the release is stable unless "prerelease" is ticked.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to create, e.g. v4.0.0 or v4.0.0-beta.1 (without it nothing is released)'
+        required: false
+        default: ''
+        type: string
+      title:
+        description: 'Release title (defaults to the tag)'
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: 'Create as a pre-release (not the latest release)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-tag
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate tag and title
+    runs-on: ubuntu-24.04
+    permissions:
+      # The API lists draft releases only to a token that can write.
+      contents: write
+    outputs:
+      version: ${{ steps.inputs.outputs.version }}
+      tag: ${{ steps.inputs.outputs.tag }}
+      title: ${{ steps.inputs.outputs.title }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Resolve and check the inputs
+        id: inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG" ]; then
+            echo "::error::no tag given: start the workflow with a tag such as v4.0.0"
+            exit 1
+          fi
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::tag '$TAG' must look like v1.2.3 (optionally with a -suffix)"; exit 1 ;;
+          esac
+          version="${TAG#v}"
+          title="${TITLE:-$TAG}"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "::error::tag $TAG exists already"
+            exit 1
+          fi
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .id")
+          [ -z "$releases" ] || {
+            echo "::error::a release for $TAG exists already (an unpublished draft?): delete it first"
+            exit 1
+          }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+          echo "ready to build $TAG ('$title', prerelease=${{ inputs.prerelease }})"
+
+  build:
+    name: Build
+    needs: prepare
+    uses: ./.github/workflows/build.yml
+    with:
+      release: true
+      version: ${{ needs.prepare.outputs.version }}
+    secrets: inherit
+
+  vendor:
+    name: Vendored sources (Flatpak)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: The vendored sources and the Flathub manifest
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          npm run build
+          go -C tools run ./zstdassets -src ../dist -dst ../app/assets/dist
+          go mod vendor
+          vendor="Rclone-UI-$VERSION-vendor.tar.gz"
+          mkdir -p out
+          tar -czf "out/$vendor" vendor app/assets/dist
+          sed -e "s|@VERSION@|$VERSION|g" \
+              -e "s|@COMMIT@|$GITHUB_SHA|g" \
+              -e "s|@SHA256@|$(sha256sum "out/$vendor" | cut -d' ' -f1)|g" \
+              build/flatpak/org.rclone.ui.yml > out/org.rclone.ui.yml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-vendor
+          path: out/*
+          retention-days: 7
+
+  release:
+    name: Create the release
+    needs: [prepare, build, vendor]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      TITLE: ${{ needs.prepare.outputs.title }}
+      PRERELEASE: ${{ inputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: The feed
+        run: |
+          go run ./build/release manifest -version "$VERSION" \
+            -base-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" \
+            -rclone "$(go list -m -f '{{.Version}}' github.com/rclone/rclone)" \
+            -notes "See https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" dist
+          go run ./build/release check -version "$VERSION" dist
+
+      - name: The release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$PRERELEASE" = true ]; then
+            gh release create "$TAG" --prerelease --latest=false --title "$TITLE" \
+              --notes "Rclone UI $TAG, built from $GITHUB_SHA." \
+              --target "$GITHUB_SHA" dist/*
+          else
+            gh release create "$TAG" --title "$TITLE" \
+              --notes "Rclone UI $TAG, built from $GITHUB_SHA." \
+              --target "$GITHUB_SHA" dist/*
+          fi
